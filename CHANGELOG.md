@@ -13,6 +13,12 @@
   continues non-stop. New `GET /api/shuffle` endpoint with cached-home fallback.
 - Browser and integration tests covering playlist CRUD/loop and shuffle
   refresh/fallback/UI flows.
+- Smoother playback transitions: pressing next/previous or clicking another
+  track keeps the current audio playing while the next track is prepared or
+  downloaded; the next 2 queue tracks are prefetched in the background and
+  shuffle fetches the next suggestion batch before the queue runs out. Playback
+  status now shows "Preparing next track…" / download progress instead of
+  silently stopping.
 
 ## v0.1.0 — 2026-12-17
 

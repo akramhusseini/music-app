@@ -37,7 +37,9 @@ struct State {
     play_seq: u64,
     play_mode: PlayMode,
     mode_note: String,
+    preparing: bool,
     shuffle_loading: bool,
+    shuffle_prefetching: bool,
     pending_add: Option<Track>,
     current_playlist: Option<PlaylistDetail>,
     playlists: Vec<PlaylistSummary>,
@@ -591,7 +593,9 @@ fn auth_expired() {
         st.current_track = None;
         st.play_mode = PlayMode::Normal;
         st.mode_note.clear();
+        st.preparing = false;
         st.shuffle_loading = false;
+        st.shuffle_prefetching = false;
         st.pending_add = None;
         st.current_playlist = None;
         st.playlists.clear();
@@ -1474,12 +1478,12 @@ async fn play_track_action(
         st.current_track = Some(track.clone());
         st.play_mode = mode;
         st.mode_note = note;
+        st.preparing = true;
         st.play_seq += 1;
         st.play_seq
     });
-    let audio = audio_el();
-    let _ = audio.pause();
-    update_play_icon(false);
+    // Keep any currently playing audio running while the next track is
+    // prepared; switching the source only happens in start_audio() once ready.
     set_hidden(&get_el("player"), false);
     set_text("player-title", &track.title);
     set_text("player-artist", &track.subtitle);
@@ -1487,7 +1491,7 @@ async fn play_track_action(
     set_text("time-dur", "0:00");
     input_el("seek").set_value("0");
     highlight_current(&track.video_id);
-    set_player_status("Preparing…");
+    set_player_status("Preparing next track…");
     prepare_and_play(
         track.video_id.clone(),
         track.title.clone(),
@@ -1499,6 +1503,21 @@ async fn play_track_action(
 
 fn is_current(seq: u64) -> bool {
     STATE.with(|s| s.borrow().play_seq == seq)
+}
+
+fn finish_preparing(seq: u64) {
+    if is_current(seq) {
+        STATE.with(|s| s.borrow_mut().preparing = false);
+    }
+}
+
+fn fail_preparing(seq: u64) {
+    if is_current(seq) {
+        STATE.with(|s| s.borrow_mut().preparing = false);
+        let audio = audio_el();
+        let _ = audio.pause();
+        update_play_icon(false);
+    }
 }
 
 fn current_mode_note() -> String {
@@ -1516,6 +1535,7 @@ async fn prepare_and_play(video_id: String, title: String, artist: String, seq: 
         Err(code) => {
             if is_current(seq) {
                 set_player_status(&format!("Prepare failed: {}", describe_error(&code)));
+                fail_preparing(seq);
             }
             return;
         }
@@ -1541,6 +1561,7 @@ async fn prepare_and_play(video_id: String, title: String, artist: String, seq: 
                     .unwrap_or("unknown error");
                 if is_current(seq) {
                     set_player_status(&format!("Download failed: {message}"));
+                    fail_preparing(seq);
                 }
                 return;
             }
@@ -1571,6 +1592,7 @@ async fn prepare_and_play(video_id: String, title: String, artist: String, seq: 
             Err(code) => {
                 if is_current(seq) {
                     set_player_status(&format!("Status failed: {}", describe_error(&code)));
+                    fail_preparing(seq);
                 }
                 return;
             }
@@ -1578,6 +1600,121 @@ async fn prepare_and_play(video_id: String, title: String, artist: String, seq: 
     }
     if is_current(seq) {
         set_player_status("Still preparing — tap ▶ when ready");
+        finish_preparing(seq);
+    }
+}
+
+fn prefetch_track(video_id: String) {
+    spawn_local(async move {
+        let path = format!("/api/tracks/{video_id}/prepare");
+        let _ = api("POST", &path, Some(json!({}))).await;
+    });
+}
+
+fn spawn_shuffle_prefetch(seq: u64) {
+    let should = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if st.shuffle_prefetching || st.shuffle_loading {
+            return false;
+        }
+        st.shuffle_prefetching = true;
+        true
+    });
+    if !should {
+        return;
+    }
+    spawn_local(async move {
+        let ids = STATE.with(|s| {
+            let st = s.borrow();
+            if st.play_seq != seq || st.play_mode != PlayMode::Shuffle {
+                return None;
+            }
+            Some(
+                st.queue
+                    .iter()
+                    .map(|t| t.video_id.clone())
+                    .take(300)
+                    .collect::<Vec<_>>(),
+            )
+        });
+        let Some(ids) = ids else {
+            STATE.with(|s| s.borrow_mut().shuffle_prefetching = false);
+            return;
+        };
+        let path = format!(
+            "/api/shuffle?count=10&exclude={}",
+            percent_encode(&ids.join(","))
+        );
+        let result = api("GET", &path, None).await;
+        let items: Vec<Track> = match &result {
+            Ok(data) => data
+                .get("items")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| serde_json::from_value::<Track>(v.clone()).ok())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        let appended = STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            st.shuffle_prefetching = false;
+            if st.play_seq != seq || st.play_mode != PlayMode::Shuffle || items.is_empty() {
+                return false;
+            }
+            st.queue.extend(items);
+            true
+        });
+        if appended {
+            prefetch_ahead();
+        }
+    });
+}
+
+fn prefetch_ahead() {
+    let snapshot = STATE.with(|s| {
+        let st = s.borrow();
+        let idx = st.current_index?;
+        Some((st.play_seq, idx, st.queue.clone(), st.play_mode))
+    });
+    let Some((seq, idx, queue, mode)) = snapshot else {
+        return;
+    };
+    let len = queue.len();
+    if len == 0 {
+        return;
+    }
+    let mut next_ids: Vec<String> = Vec::new();
+    match mode {
+        PlayMode::Normal => {
+            for offset in 1..=2 {
+                if idx + offset < len {
+                    next_ids.push(queue[idx + offset].video_id.clone());
+                }
+            }
+        }
+        PlayMode::LoopPlaylist => {
+            let max_offset = if len == 1 { 1 } else { 2 };
+            for offset in 1..=max_offset {
+                let next_idx = (idx + offset) % len;
+                next_ids.push(queue[next_idx].video_id.clone());
+            }
+        }
+        PlayMode::Shuffle => {
+            if idx + 2 >= len {
+                spawn_shuffle_prefetch(seq);
+            }
+            for offset in 1..=2 {
+                if idx + offset < len {
+                    next_ids.push(queue[idx + offset].video_id.clone());
+                }
+            }
+        }
+    }
+    for id in next_ids {
+        prefetch_track(id);
     }
 }
 
@@ -1585,9 +1722,11 @@ async fn start_audio(video_id: &str, seq: u64) {
     if !is_current(seq) {
         return;
     }
+    finish_preparing(seq);
     let audio = audio_el();
     audio.set_src(&format!("/api/audio/{video_id}"));
     set_player_status("Loading…");
+    prefetch_ahead();
     match audio.play() {
         Ok(promise) => match JsFuture::from(promise).await {
             Ok(_) => {
@@ -2038,10 +2177,23 @@ pub fn start() {
         }
     });
     on_event(&audio, "ended", |_| {
-        update_play_icon(false);
-        spawn_local(async {
-            play_relative(1).await;
+        let audio_src = audio_el().src();
+        let should_advance = STATE.with(|s| {
+            let st = s.borrow();
+            if st.preparing {
+                return false;
+            }
+            let Some(current) = &st.current_track else {
+                return false;
+            };
+            audio_src.contains(&format!("/api/audio/{}", current.video_id))
         });
+        if should_advance {
+            update_play_icon(false);
+            spawn_local(async {
+                play_relative(1).await;
+            });
+        }
     });
     on_event(&audio, "error", |_| {
         set_player_status("Playback error — check the track or retry");
