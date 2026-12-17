@@ -1,0 +1,40 @@
+[package]
+name = "music-app"
+version = "0.1.0"
+edition = "2021"
+description = "Private YouTube Music player (passkey auth, Rust/WASM frontend)"
+license = "MIT"
+repository = "https://github.com/akramhusseini/music-app"
+publish = false
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["fs", "compression-gzip"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rand = "0.8"
+sha2 = "0.10"
+sha1 = "0.10"
+subtle = "2"
+clap = { version = "4", features = ["derive"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+url = "2"
+webauthn-rs = "0.6"
+# Same exact version as webauthn-rs, so the option types are the same crate.
+webauthn-rs-core = "=0.6.3"
+rusqlite = { version = "0.40", features = ["bundled"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "gzip", "stream", "default-tls", "http2", "charset"] }
+tokio-util = { version = "0.7", features = ["io"] }
+futures-util = "0.3"
+bytes = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
+debug = false

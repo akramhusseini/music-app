@@ -1,0 +1,48 @@
+# Example system unit for a system-wide deployment. Replace YOUR_USER and paths.
+# The installer normally generates a user unit instead; if adapting this file,
+# make sure the service user can read the cookie source and write only the
+# data/state directories.
+[Unit]
+Description=music-app private YouTube Music player
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=YOUR_USER
+Group=YOUR_USER
+WorkingDirectory=/home/YOUR_USER/music-app
+Environment=HOME=/home/YOUR_USER
+Environment=XDG_CACHE_HOME=/home/YOUR_USER/.local/share/music-app/cache
+Environment=DENO_DIR=/home/YOUR_USER/.local/share/music-app/deno-cache
+ExecStart=/home/YOUR_USER/.local/lib/music-app/music-app \
+  --bind 127.0.0.1:8453 \
+  --origin https://music.example.com \
+  --rp-id music.example.com \
+  --allowed-host music.example.com \
+  --static-dir /home/YOUR_USER/.local/lib/music-app/dist \
+  --state-dir /home/YOUR_USER/.local/state/music-app \
+  --data-dir /home/YOUR_USER/.local/share/music-app \
+  --firefox-home /home/YOUR_USER \
+  --yt-dlp /home/YOUR_USER/.local/bin/yt-dlp \
+  --ffmpeg /usr/bin/ffmpeg \
+  --deno /home/YOUR_USER/.local/lib/music-app/runtime/deno \
+  --cache-max-gb 20
+# For a Netscape cookies.txt file instead of Firefox, add:
+#   --cookies-file /home/YOUR_USER/music-cookies.txt
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/YOUR_USER/.local/share/music-app /home/YOUR_USER/.local/state/music-app
+PrivateTmp=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryMax=512M
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover"
+    />
+    <meta name="color-scheme" content="dark" />
+    <meta name="format-detection" content="telephone=no" />
+    <title>music</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <!-- login ------------------------------------------------------------ -->
+    <section id="screen-login" class="screen">
+      <div class="panel">
+        <h1>music</h1>
+        <p class="hint">Private YouTube Music · WireGuard only</p>
+
+        <button id="btn-passkey" type="button" class="primary hidden">
+          Sign in with passkey
+        </button>
+        <p id="login-error" class="error" role="alert"></p>
+
+        <div id="setup-block" class="stack hidden">
+          <h2>First-time setup</h2>
+          <label for="enrol-code">Enrolment code</label>
+          <input
+            id="enrol-code"
+            name="code"
+            placeholder="XXXXX-XXXXX-XXXXX-XXXXX"
+            autocapitalize="characters"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <label for="device-label">Device label</label>
+          <input id="device-label" name="label" placeholder="iPhone" maxlength="40" value="iPhone" autocomplete="off" />
+          <button id="btn-setup" type="button">Create passkey</button>
+          <p id="setup-error" class="error" role="alert"></p>
+          <p class="hint">
+            Run <code>music-app enroll-code</code> on the server to get a code. It is
+            single use and expires after 10 minutes.
+          </p>
+        </div>
+
+        <p class="hint">
+          <button id="btn-recovery-toggle" type="button" class="link">Use recovery code</button>
+          <span class="sep">·</span>
+          <button id="btn-setup-toggle" type="button" class="link">First-time setup</button>
+        </p>
+        <div id="recovery-block" class="stack hidden">
+          <label for="recovery-code">Recovery code</label>
+          <input
+            id="recovery-code"
+            name="recovery_code"
+            placeholder="XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX"
+            autocapitalize="characters"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button id="btn-recovery" type="button">Continue</button>
+          <p id="recovery-error" class="error" role="alert"></p>
+        </div>
+
+        <div id="dev-block" class="stack hidden">
+          <label for="dev-token">Dev token (loopback only)</label>
+          <input id="dev-token" name="token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" />
+          <button id="btn-dev" type="button">Unlock with token</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- app -------------------------------------------------------------- -->
+    <section id="screen-app" class="screen hidden">
+      <header class="topbar">
+        <span class="brand">music</span>
+        <nav class="tabs" aria-label="Views">
+          <button id="tab-home" type="button" class="tab active">For you</button>
+          <button id="tab-search" type="button" class="tab">Search</button>
+          <button id="tab-hidden" type="button" class="tab">Hidden</button>
+        </nav>
+        <button id="btn-refresh" type="button" class="icon" aria-label="Refresh recommendations" title="Refresh recommendations">↻</button>
+        <button id="btn-settings" type="button" class="icon" aria-label="Settings" title="Settings">⚙</button>
+      </header>
+
+      <div id="banner" class="banner hidden" role="status">
+        <span id="banner-text"></span>
+        <button id="banner-dismiss" type="button" aria-label="Dismiss">✕</button>
+      </div>
+
+      <main id="view-home" class="view">
+        <div id="home-sections"></div>
+        <p id="home-status" class="empty">Loading recommendations…</p>
+      </main>
+
+      <main id="view-search" class="view hidden">
+        <form id="search-form" class="search-row" autocomplete="off">
+          <input id="search-input" name="q" type="search" placeholder="Search songs, artists…" autocapitalize="off" spellcheck="false" />
+          <button type="submit" class="primary">Search</button>
+        </form>
+        <p id="search-status" class="hint"></p>
+        <div id="search-results" class="rows"></div>
+      </main>
+
+      <main id="view-hidden" class="view hidden">
+        <p class="hint">Tracks you disliked or told YouTube not to recommend. Restoring only removes the local filter.</p>
+        <p id="hidden-status" class="hint"></p>
+        <div id="hidden-list" class="rows"></div>
+      </main>
+
+      <footer id="player" class="player hidden">
+        <div class="player-top">
+          <div class="player-track">
+            <span id="player-title"></span>
+            <span id="player-artist" class="hint"></span>
+          </div>
+          <div class="player-controls">
+            <button id="btn-prev" type="button" aria-label="Previous">⏮</button>
+            <button id="btn-play" type="button" class="primary round" aria-label="Play">▶</button>
+            <button id="btn-next" type="button" aria-label="Next">⏭</button>
+          </div>
+        </div>
+        <div class="player-progress">
+          <span id="time-cur" class="time">0:00</span>
+          <input id="seek" type="range" min="0" max="100" step="0.1" value="0" aria-label="Seek" />
+          <span id="time-dur" class="time">0:00</span>
+        </div>
+        <div id="player-status" class="hint player-status"></div>
+      </footer>
+      <audio id="audio" preload="none"></audio>
+    </section>
+
+    <!-- settings --------------------------------------------------------- -->
+    <section id="panel-settings" class="overlay hidden">
+      <div class="sheet">
+        <header class="panel-head">
+          <h1>Settings</h1>
+          <button id="btn-settings-close" type="button">Close</button>
+        </header>
+
+        <h2>Cache</h2>
+        <p id="cache-stats" class="hint"></p>
+        <button id="btn-clear-cache" type="button" class="danger">Clear audio cache</button>
+
+        <h2>Passkeys</h2>
+        <div id="passkey-list" class="rows"></div>
+        <label for="add-passkey-label">New device label</label>
+        <input id="add-passkey-label" name="label" placeholder="iPad" maxlength="40" autocomplete="off" />
+        <button id="btn-add-passkey" type="button">Add another passkey</button>
+
+        <h2>Browser sessions</h2>
+        <div id="browser-sessions" class="rows"></div>
+        <button id="btn-logout-all" type="button" class="danger">Log out everywhere</button>
+        <button id="btn-logout" type="button">Log out</button>
+        <p id="settings-error" class="error" role="alert"></p>
+        <p class="hint">A gateway restart also signs every browser out; passkeys stay enrolled.</p>
+      </div>
+    </section>
+
+    <!-- recovery code dialog --------------------------------------------- -->
+    <div id="dialog-recovery" class="overlay hidden" role="dialog" aria-modal="true">
+      <div class="sheet">
+        <h1>Save your recovery code</h1>
+        <p class="hint">Shown once. Use it if you lose every passkey.</p>
+        <pre id="recovery-code-value" class="code"></pre>
+        <button id="btn-saved-recovery" type="button" class="primary">I saved it</button>
+      </div>
+    </div>
+
+    <div id="toast" class="toast hidden" role="status"></div>
+
+    <script type="module" src="/main.js"></script>
+  </body>
+</html>

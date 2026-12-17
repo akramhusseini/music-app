@@ -1,0 +1,11 @@
+# HTTP-only block for initial certbot nginx-authenticator issuance.
+server {
+    listen 80;
+    server_name music.example.com;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/html;
+        try_files $uri =404;
+    }
+    location / { return 404; }
+}

@@ -1,0 +1,40 @@
+# Local runtime/tools downloaded by `make runtime` (not source).
+/runtime/
+/tools/
+
+# Rust and WASM build output.
+/target/
+/gateway/target/
+/web/target/
+/web/pkg/
+/web/dist/
+
+# Python caches.
+__pycache__/
+*.py[cod]
+/tests/tmp/
+
+# Local app data, caches, state and secrets. Never commit these.
+/data/
+config.toml
+.env
+.env.*
+!.env.example
+.secret_key
+*.pem
+*.key
+*.p12
+*.pfx
+credentials.json
+*credentials*.json
+cookies.txt
+*cookies*.txt
+cookies.sqlite*
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.db
+*.db-*
+*.log
+id_rsa
+id_rsa.*

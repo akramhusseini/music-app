@@ -1,0 +1,49 @@
+# HTTPS reverse proxy for music-app. Replace music.example.com, certificate
+# lineage paths, and the allow-list with your own values. It is recommended to
+# also restrict access with a VPN/firewall and to request the certificate with
+# certbot's nginx authenticator (never --standalone).
+
+limit_req_zone $binary_remote_addr zone=music_auth:1m rate=30r/m;
+
+server {
+    listen 80;
+    server_name music.example.com;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/html;
+        try_files $uri =404;
+    }
+    location / { return 404; }
+}
+
+server {
+    listen 443 ssl;
+    server_name music.example.com;
+    ssl_certificate /etc/letsencrypt/live/music.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/music.example.com/privkey.pem;
+    include /etc/letsencrypt/options-ssl-nginx.conf;
+    ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem;
+
+    # Restrict who can reach the private app (loopback + your VPN/LAN subnet).
+    allow 127.0.0.1;
+    allow ::1;
+    # allow YOUR_VPN_SUBNET;
+    deny all;
+
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    server_tokens off;
+    access_log /var/log/nginx/music.access.log;
+    client_max_body_size 1m;
+
+    location /api/auth/ {
+        limit_req zone=music_auth burst=10 nodelay;
+        proxy_pass http://127.0.0.1:8453;
+        include /etc/nginx/snippets/music-proxy.conf;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:8453;
+        include /etc/nginx/snippets/music-proxy.conf;
+        proxy_read_timeout 60s;
+    }
+}
