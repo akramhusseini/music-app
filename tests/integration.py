@@ -539,6 +539,10 @@ def main():
         # --- unauthenticated / guard basics ---
         r = server.get("/api/home")
         check(r.status_code == 401, "unauthenticated /api/home is 401")
+        r = server.get("/api/shuffle")
+        check(r.status_code == 401, "unauthenticated /api/shuffle is 401")
+        r = server.get("/api/playlists")
+        check(r.status_code == 401, "unauthenticated /api/playlists is 401")
         r = requests.get(origin + "/", headers={"Host": "evil.example"})
         check(r.status_code == 421, "wrong Host is 421")
         r = requests.post(origin + "/api/login", json={"token": "x"}, headers={"Origin": "https://evil.example"})
@@ -592,6 +596,26 @@ def main():
         j = r.json()
         check(j.get("stale") is True and "warning" in j, "failed refresh marks stale and warns")
         check(len([it for sec in j["sections"] for it in sec["items"]]) >= 3, "stale home still has cached items")
+
+        # --- shuffle suggestions ---
+        calls_before = mock.home_calls
+        r = server.get("/api/shuffle?count=2&refresh=1&exclude=AAAAAAAAAAA,BBBBBBBBBBB")
+        check(r.status_code == 200, f"shuffle 200 ({r.status_code}: {r.text[:120]})")
+        j = r.json()
+        check(len(j["items"]) == 2 and j["items"][0]["video_id"] == VIDEO_GAMMA, "shuffle prioritizes unseen suggestions")
+        check(
+            all(it["video_id"] in {VIDEO_ALPHA, VIDEO_BETA, VIDEO_GAMMA} for it in j["items"]),
+            "shuffle items come from home suggestions",
+        )
+        check(j.get("refreshed") is True and mock.home_calls == calls_before + 1, "shuffle refresh hits YouTube home")
+        calls_before = mock.home_calls
+        r = server.get("/api/shuffle?count=1")
+        check(r.status_code == 200 and len(r.json()["items"]) == 1, "shuffle uses cached home when fresh")
+        check(mock.home_calls == calls_before, "fresh shuffle cache skips upstream")
+        mock.fail_home = True
+        r = server.get("/api/shuffle?count=1&refresh=1")
+        mock.fail_home = False
+        check(r.status_code == 200 and r.json().get("warning") and len(r.json()["items"]) == 1, "shuffle falls back to cached suggestions")
 
         # --- search + cache ---
         r = server.get("/api/search?q=mock%20song")
@@ -664,6 +688,9 @@ def main():
         check(r.status_code == 200 and any(x["video_id"] == VIDEO_BETA for x in r.json()["items"]), "disliked track hidden locally")
         r = server.get("/api/home?refresh=1")
         check(VIDEO_BETA not in [it["video_id"] for sec in r.json()["sections"] for it in sec["items"]], "hidden track filtered from home")
+        r = server.get("/api/shuffle?refresh=1&count=50")
+        shuffle_ids = [it["video_id"] for it in r.json()["items"]]
+        check(VIDEO_BETA not in shuffle_ids and set(shuffle_ids) <= {VIDEO_ALPHA, VIDEO_GAMMA}, "hidden track filtered from shuffle")
         r = server.get("/api/search?q=mock%20song&refresh=1")
         check(r.status_code == 200, "search refresh still works")
 
@@ -691,6 +718,53 @@ def main():
         check(VIDEO_BETA not in [x["video_id"] for x in r.json()["items"]], "restored track removed from hidden")
         r = server.get("/api/home?refresh=1")
         check(VIDEO_BETA in [it["video_id"] for sec in r.json()["sections"] for it in sec["items"]], "restored track returns to home")
+
+        # --- playlists ---
+        r = server.post("/api/playlists", {"name": "  Road Trip  "})
+        check(r.status_code == 200, f"playlist create 200 ({r.status_code}: {r.text[:120]})")
+        playlist_id = r.json()["playlist"]["id"]
+        check(r.json()["playlist"]["name"] == "Road Trip", "playlist name trimmed")
+        r = server.post("/api/playlists", {"name": "road trip"})
+        check(r.status_code == 409 and r.json()["error"] == "playlist_exists", "duplicate playlist name rejected")
+        r = server.post("/api/playlists", {"name": "   "})
+        check(r.status_code == 400 and r.json()["error"] == "invalid_name", "empty playlist name rejected")
+        r = server.post("/api/playlists", {"name": "No CSRF"}, csrf=False)
+        check(r.status_code == 403, "playlist mutation requires CSRF")
+        r = server.get("/api/playlists")
+        check(r.status_code == 200 and any(p["id"] == playlist_id and p["track_count"] == 0 for p in r.json()["playlists"]), "playlist list shows new playlist")
+        item = {
+            "video_id": VIDEO_ALPHA,
+            "title": "Alpha Song",
+            "subtitle": "Artist A",
+            "thumbnail": mock.cover_url,
+            "feedback_token": TOKEN_ALPHA,
+        }
+        r = server.post(f"/api/playlists/{playlist_id}/items", item)
+        check(r.status_code == 200 and r.json()["added"] is True, "add track to playlist")
+        r = server.post(f"/api/playlists/{playlist_id}/items", item)
+        check(r.status_code == 200 and r.json()["added"] is False, "duplicate playlist item is idempotent")
+        r = server.post(
+            f"/api/playlists/{playlist_id}/items",
+            {"video_id": VIDEO_BETA, "title": "Beta Song", "subtitle": "Artist B"},
+        )
+        check(r.status_code == 200 and r.json()["added"] is True, "add second track to playlist")
+        r = server.get(f"/api/playlists/{playlist_id}")
+        detail = r.json()
+        check(r.status_code == 200 and detail["name"] == "Road Trip", "playlist detail fetched")
+        check([it["video_id"] for it in detail["items"]] == [VIDEO_ALPHA, VIDEO_BETA], "playlist preserves insertion order")
+        check(detail["items"][0]["thumbnail"] == mock.cover_url, "playlist item metadata stored")
+        r = server.post("/api/playlists/999999/items", item)
+        check(r.status_code == 404 and r.json()["error"] == "playlist_not_found", "add to missing playlist is 404")
+        r = server.delete(f"/api/playlists/{playlist_id}/items/{VIDEO_ALPHA}")
+        check(r.status_code == 200, "remove playlist item")
+        r = server.delete(f"/api/playlists/{playlist_id}/items/{VIDEO_ALPHA}")
+        check(r.status_code == 404 and r.json()["error"] == "playlist_item_not_found", "removing missing item is 404")
+        r = server.get(f"/api/playlists/{playlist_id}")
+        check([it["video_id"] for it in r.json()["items"]] == [VIDEO_BETA], "playlist item removed")
+        r = server.delete(f"/api/playlists/{playlist_id}")
+        check(r.status_code == 200, "delete playlist")
+        r = server.get(f"/api/playlists/{playlist_id}")
+        check(r.status_code == 404 and r.json()["error"] == "playlist_not_found", "deleted playlist is gone")
 
         # --- cache stats and clear ---
         r = server.get("/api/cache")

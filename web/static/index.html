@@ -79,6 +79,7 @@
         <nav class="tabs" aria-label="Views">
           <button id="tab-home" type="button" class="tab active">For you</button>
           <button id="tab-search" type="button" class="tab">Search</button>
+          <button id="tab-playlists" type="button" class="tab">Lists</button>
           <button id="tab-hidden" type="button" class="tab">Hidden</button>
         </nav>
         <button id="btn-refresh" type="button" class="icon" aria-label="Refresh recommendations" title="Refresh recommendations">↻</button>
@@ -91,6 +92,9 @@
       </div>
 
       <main id="view-home" class="view">
+        <div class="home-actions">
+          <button id="btn-shuffle" type="button" class="primary">🔀 Shuffle my suggestions</button>
+        </div>
         <div id="home-sections"></div>
         <p id="home-status" class="empty">Loading recommendations…</p>
       </main>
@@ -102,6 +106,29 @@
         </form>
         <p id="search-status" class="hint"></p>
         <div id="search-results" class="rows"></div>
+      </main>
+
+      <main id="view-playlists" class="view hidden">
+        <div id="playlists-browser">
+          <form id="new-playlist-form" class="search-row" autocomplete="off">
+            <input id="new-playlist-name" name="name" placeholder="New playlist name" maxlength="80" autocomplete="off" />
+            <button type="submit" class="primary">Create</button>
+          </form>
+          <p id="playlists-status" class="hint"></p>
+          <div id="playlists-list" class="rows"></div>
+        </div>
+        <div id="playlist-detail" class="hidden">
+          <div class="detail-head">
+            <button id="playlist-back" type="button">← Lists</button>
+            <h2 id="playlist-title"></h2>
+          </div>
+          <div class="home-actions">
+            <button id="btn-playlist-play" type="button" class="primary">▶ Play looping</button>
+            <button id="btn-playlist-delete" type="button" class="danger">Delete</button>
+          </div>
+          <p id="playlist-status" class="hint"></p>
+          <div id="playlist-tracks" class="rows"></div>
+        </div>
       </main>
 
       <main id="view-hidden" class="view hidden">
@@ -156,6 +183,24 @@
         <button id="btn-logout" type="button">Log out</button>
         <p id="settings-error" class="error" role="alert"></p>
         <p class="hint">A gateway restart also signs every browser out; passkeys stay enrolled.</p>
+      </div>
+    </section>
+
+    <!-- add to playlist overlay ----------------------------------------- -->
+    <section id="panel-playlist-add" class="overlay hidden">
+      <div class="sheet">
+        <header class="panel-head">
+          <h1>Add to playlist</h1>
+          <button id="btn-playlist-add-close" type="button">Close</button>
+        </header>
+        <p id="playlist-add-track" class="hint"></p>
+        <div id="playlist-choices" class="rows"></div>
+        <h2>New playlist</h2>
+        <div class="search-row">
+          <input id="new-playlist-name-add" name="new_playlist" placeholder="Playlist name" maxlength="80" autocomplete="off" />
+          <button id="btn-create-playlist-add" type="button" class="primary">Create &amp; add</button>
+        </div>
+        <p id="playlist-add-error" class="error" role="alert"></p>
       </div>
     </section>
 

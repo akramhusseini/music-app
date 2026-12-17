@@ -103,8 +103,27 @@ Login is passkey-only.
 - **Dislike:** `like/dislike` `{target:{videoId}}`.
 - **Not interested / feedback:** `feedback` `{feedbackTokens:[token]}`. When no
   token is available, falls back to `like/dislike`.
-- **Hidden list:** local SQLite; filtered out of home/search responses and
-  shown in the Hidden tab for local restore.
+- **Hidden list:** local SQLite; filtered out of home/search/shuffle responses
+  and shown in the Hidden tab for local restore.
+
+### Playlists and shuffle
+
+- **Playlists:** SQLite `playlists` and `playlist_items` tables. Endpoints:
+  `GET/POST /api/playlists`, `GET/DELETE /api/playlists/{id}`,
+  `POST /api/playlists/{id}/items`, `DELETE /api/playlists/{id}/items/{video_id}`.
+  Names are trimmed, 1–80 chars, unique case-insensitively; items store title,
+  subtitle, thumbnail and optional feedback token so playlists work without
+  home/search cache. Adding the same video twice is idempotent.
+- **Playlist loop:** the frontend plays a playlist queue with `LoopPlaylist`
+  mode; `ended`/next/previous wrap around the queue index, so playback keeps
+  looping continuously.
+- **Shuffle:** `GET /api/shuffle?count=N&exclude=id1,id2&refresh=1` builds a
+  pool from the current YouTube home suggestions (live refresh or cached
+  fallback, hidden tracks removed, deduped), randomly prioritises tracks not in
+  `exclude`, and fills from seen tracks only when the unseen pool is exhausted
+  so playback can continue non-stop. The frontend appends each batch to the
+  shuffle queue and requests more automatically at the end; failed batches are
+  retried with a short backoff.
 
 ### Upstream failure policy
 
@@ -144,6 +163,10 @@ hidden(video_id TEXT PRIMARY KEY, title TEXT, artist TEXT, reason TEXT, created_
 audio_cache(video_id TEXT PRIMARY KEY, filename TEXT, size_bytes INTEGER, title TEXT, artist TEXT, added_at INTEGER, last_played_at INTEGER);
 covers(url_hash TEXT PRIMARY KEY, url TEXT, content_type TEXT, fetched_at INTEGER, size_bytes INTEGER);
 history(id INTEGER PRIMARY KEY AUTOINCREMENT, video_id TEXT, title TEXT, artist TEXT, played_at INTEGER);
+playlists(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE COLLATE NOCASE, created_at INTEGER, updated_at INTEGER);
+playlist_items(id INTEGER PRIMARY KEY AUTOINCREMENT, playlist_id INTEGER REFERENCES playlists(id) ON DELETE CASCADE,
+               video_id TEXT, title TEXT, subtitle TEXT, thumbnail TEXT, feedback_token TEXT,
+               position INTEGER, added_at INTEGER, UNIQUE(playlist_id, video_id));
 ```
 
 State dir is `0700` with files `0600`; data dir is `0700`. Credential, code,
@@ -155,13 +178,16 @@ audit and epoch files use atomic `O_EXCL` temp + fsync + rename writes.
   `web/dist/music_web.js` + `music_web_bg.wasm`; `index.html`, `styles.css` and
   a two-line `main.js` loader are static.
 - Screens: login (passkey / first-time setup / recovery / loopback dev token),
-  and app with **For you**, **Search**, **Hidden** tabs, persistent player,
-  queue/seek/prev/next, dislike and not-interested buttons, hidden restore, and
-  Settings (cache stats/clear, passkeys with step-up, browser sessions, logout,
-  logout-all).
+  and app with **For you**, **Search**, **Lists** (playlists), **Hidden** tabs,
+  persistent player, queue/seek/prev/next, dislike/not-interested and
+  add-to-playlist buttons, hidden restore, playlist detail with loop playback,
+  “Shuffle my suggestions”, and Settings (cache stats/clear, passkeys with
+  step-up, browser sessions, logout, logout-all).
 - Playback: clicking a row prepares/downloads, then points `<audio>` at
   `/api/audio/{id}`; UI shows progress states and handles Safari's
-  gesture-after-download case by asking for a tap on ▶ if needed.
+  gesture-after-download case by asking for a tap on ▶ if needed. Queue modes:
+  normal (bounded), playlist loop (wraps around) and shuffle (auto-fetches the
+  next random suggestion batch).
 - WebAuthn is implemented in Rust/WASM using `js_sys`/`Reflect` and
   `navigator.credentials`: base64url decode/encode, option conversion, and
   credential JSON assembly. No inline JS.

@@ -23,6 +23,13 @@ Login is passkey-only (WebAuthn), with no third-party CDN or frontend framework.
 - **Dislike / Not interested:** calls YouTube Music's `like/dislike` or sends
   the item's `feedback` token, and hides the track locally. The Hidden tab can
   restore local visibility (remote feedback is not undone).
+- **Playlists with continuous loop:** create named playlists, add tracks with
+  the ＋ button on any row, remove tracks or delete playlists, and play a
+  playlist in a continuous loop (next/previous wrap around).
+- **Endless shuffle mode:** “Shuffle my suggestions” loads a random mix from
+  your YouTube Music home suggestions (with hidden tracks filtered out), plays
+  continuously, and automatically fetches another random batch when the queue
+  runs out.
 - **Passkey auth:** WebAuthn resident key with user verification, first-run
   enrolment via a one-time CLI code, single-use recovery code, per-browser
   sessions, step-up for sensitive actions, and `logout-all`.

@@ -233,6 +233,17 @@ async fn serve(cfg: Config, addr: SocketAddr) -> Result<(), Box<dyn std::error::
         .route("/api/hidden/{id}", delete(api::delete_hidden))
         .route("/api/tracks/{id}/prepare", post(api::prepare_track))
         .route("/api/tracks/{id}/status", get(api::track_status))
+        .route("/api/playlists", get(api::list_playlists).post(api::create_playlist))
+        .route(
+            "/api/playlists/{id}",
+            get(api::get_playlist).delete(api::delete_playlist),
+        )
+        .route("/api/playlists/{id}/items", post(api::add_playlist_item))
+        .route(
+            "/api/playlists/{id}/items/{video_id}",
+            delete(api::remove_playlist_item),
+        )
+        .route("/api/shuffle", get(api::shuffle))
         .route("/api/cache", get(api::cache_info))
         .route("/api/cache/audio", delete(api::clear_audio_cache))
         .layer(CompressionLayer::new());

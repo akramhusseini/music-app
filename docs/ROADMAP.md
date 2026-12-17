@@ -1,5 +1,11 @@
 # Roadmap
 
+## Unreleased (main)
+
+- Named playlists with add/remove/delete and continuous playlist loop.
+- Endless shuffle mode from YouTube home suggestions (auto-fetches more tracks).
+- Add-to-playlist overlay from any track row; Lists tab with playlist detail.
+
 ## v0.1.0 (released)
 
 - Passkey-only auth (WebAuthn resident key + UV, one-time enrolment code,
@@ -21,6 +27,6 @@
   `.m3u8` playlist; optional tokenized live playlist URL for VLC network play.
 - Music library integrations: optional export into a Jellyfin music library
   folder with embedded tags/artwork; download/export bundle for local players.
-- Likes / playlists management and smarter up-next/radio queue.
+- Likes management and smarter up-next/radio queue.
 - Multi-profile/multi-user support only if clearly needed; current design is
   deliberately single-user.

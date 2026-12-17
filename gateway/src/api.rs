@@ -16,13 +16,14 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_util::StreamExt;
+use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio_util::io::ReaderStream;
 
 use crate::auth;
-use crate::db::{CacheStats, HiddenRow};
+use crate::db::{AddItemResult, CacheStats, HiddenRow, PlaylistItem};
 use crate::passkey::{self, Credential};
 use crate::state::{AppState, SessionSnapshot};
 use crate::webauthn::{self, CeremonyKind, Grant};
@@ -1029,6 +1030,323 @@ pub async fn delete_hidden(
     }
 }
 
+// --- music: playlists ------------------------------------------------------
+
+fn valid_playlist_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 80
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+pub async fn list_playlists(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = require_session(&state, &headers, true) {
+        return response;
+    }
+    match state.db.list_playlists() {
+        Ok(playlists) => no_store(Json(json!({ "playlists": playlists })).into_response()),
+        Err(err) => {
+            tracing::warn!(error = %err, "cannot list playlists");
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "storage_error")
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PlaylistCreateBody {
+    name: String,
+}
+
+pub async fn create_playlist(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<PlaylistCreateBody>,
+) -> Response {
+    if let Err(response) = require_session(&state, &headers, true) {
+        return response;
+    }
+    let Some(name) = valid_playlist_name(&body.name) else {
+        return json_error(StatusCode::BAD_REQUEST, "invalid_name");
+    };
+    match state.db.create_playlist(&name, now_secs()) {
+        Ok(Some(id)) => no_store(
+            Json(json!({ "ok": true, "playlist": { "id": id, "name": name, "track_count": 0 } }))
+                .into_response(),
+        ),
+        Ok(None) => json_error(StatusCode::CONFLICT, "playlist_exists"),
+        Err(err) => {
+            tracing::warn!(error = %err, "cannot create playlist");
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "storage_error")
+        }
+    }
+}
+
+pub async fn get_playlist(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = require_session(&state, &headers, true) {
+        return response;
+    }
+    match state.db.get_playlist(id) {
+        Ok(Some(playlist)) => no_store(Json(playlist).into_response()),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "playlist_not_found"),
+        Err(err) => {
+            tracing::warn!(error = %err, "cannot read playlist");
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "storage_error")
+        }
+    }
+}
+
+pub async fn delete_playlist(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+) -> Response {
+    let session = match require_session(&state, &headers, true) {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    match state.db.delete_playlist(id) {
+        Ok(true) => {
+            state.audit("playlist_deleted", Some(&session.prefix()), Some(&id.to_string()));
+            no_store(Json(json!({ "ok": true })).into_response())
+        }
+        Ok(false) => json_error(StatusCode::NOT_FOUND, "playlist_not_found"),
+        Err(err) => {
+            tracing::warn!(error = %err, "cannot delete playlist");
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "storage_error")
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PlaylistAddBody {
+    video_id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    subtitle: String,
+    #[serde(default)]
+    thumbnail: Option<String>,
+    #[serde(default)]
+    feedback_token: Option<String>,
+}
+
+pub async fn add_playlist_item(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Json(body): Json<PlaylistAddBody>,
+) -> Response {
+    if let Err(response) = require_session(&state, &headers, true) {
+        return response;
+    }
+    if ytmusic::validate_video_id(&body.video_id).is_err() {
+        return json_error(StatusCode::BAD_REQUEST, "invalid_video_id");
+    }
+    let title_text = body.title.trim();
+    let title = if title_text.is_empty() {
+        body.video_id.clone()
+    } else {
+        title_text.chars().take(500).collect()
+    };
+    let subtitle = body.subtitle.trim().chars().take(500).collect();
+    let thumbnail = body.thumbnail.as_deref().map(str::trim).and_then(|url| {
+        if (url.starts_with("https://") || url.starts_with("http://")) && url.len() <= 2000 {
+            Some(url.to_string())
+        } else {
+            None
+        }
+    });
+    let feedback_token = body.feedback_token.as_deref().map(str::trim).and_then(|token| {
+        if !token.is_empty() && token.len() <= 4096 {
+            Some(token.to_string())
+        } else {
+            None
+        }
+    });
+    let item = PlaylistItem {
+        video_id: body.video_id,
+        title,
+        subtitle,
+        thumbnail,
+        feedback_token,
+    };
+    match state.db.add_playlist_item(id, &item, now_secs()) {
+        Ok(AddItemResult::Added) => no_store(
+            Json(json!({ "ok": true, "added": true })).into_response(),
+        ),
+        Ok(AddItemResult::AlreadyPresent) => no_store(
+            Json(json!({ "ok": true, "added": false })).into_response(),
+        ),
+        Ok(AddItemResult::NoPlaylist) => {
+            json_error(StatusCode::NOT_FOUND, "playlist_not_found")
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "cannot add playlist item");
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "storage_error")
+        }
+    }
+}
+
+pub async fn remove_playlist_item(
+    State(state): State<Arc<AppState>>,
+    Path((id, video_id)): Path<(i64, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = require_session(&state, &headers, true) {
+        return response;
+    }
+    if ytmusic::validate_video_id(&video_id).is_err() {
+        return json_error(StatusCode::BAD_REQUEST, "invalid_video_id");
+    }
+    match state.db.remove_playlist_item(id, &video_id, now_secs()) {
+        Ok(true) => no_store(Json(json!({ "ok": true })).into_response()),
+        Ok(false) => json_error(StatusCode::NOT_FOUND, "playlist_item_not_found"),
+        Err(err) => {
+            tracing::warn!(error = %err, "cannot remove playlist item");
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, "storage_error")
+        }
+    }
+}
+
+// --- music: shuffle suggestions --------------------------------------------
+
+#[derive(Deserialize)]
+pub struct ShuffleQuery {
+    count: Option<usize>,
+    exclude: Option<String>,
+    refresh: Option<u8>,
+}
+
+fn unique_home_tracks(feed: &HomeFeed, hidden: &HashSet<String>) -> Vec<Track> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for section in &feed.sections {
+        for track in &section.items {
+            if hidden.contains(&track.video_id) {
+                continue;
+            }
+            if seen.insert(track.video_id.clone()) {
+                out.push(track.clone());
+            }
+        }
+    }
+    out
+}
+
+pub async fn shuffle(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<ShuffleQuery>,
+) -> Response {
+    if let Err(response) = require_session(&state, &headers, true) {
+        return response;
+    }
+    let count = query.count.unwrap_or(20).clamp(1, 50);
+    let mut exclude_ids = HashSet::new();
+    if let Some(raw) = query.exclude.as_deref() {
+        for id in raw.split(',').take(500) {
+            let id = id.trim();
+            if ytmusic::validate_video_id(id).is_ok() {
+                exclude_ids.insert(id.to_string());
+            }
+        }
+    }
+    let hidden = state.db.hidden_ids().unwrap_or_default();
+    let cached = state
+        .db
+        .kv_get("home")
+        .ok()
+        .flatten()
+        .and_then(|(raw, ts)| serde_json::from_str::<HomeFeed>(&raw).ok().map(|f| (f, ts)));
+    let now = now_secs();
+    let force = query.refresh.unwrap_or(0) != 0;
+    let mut feed: Option<HomeFeed> = None;
+    let mut warning: Option<String> = None;
+    let mut refreshed = false;
+
+    if !force {
+        if let Some((cached_feed, ts)) = &cached {
+            if now - *ts < HOME_TTL {
+                feed = Some(cached_feed.clone());
+            }
+        }
+    }
+    if feed.is_none() {
+        match state.yt.home().await {
+            Ok(live) => {
+                if let Ok(raw) = serde_json::to_string(&live) {
+                    let _ = state.db.kv_set("home", &raw, now);
+                }
+                feed = Some(live);
+                refreshed = true;
+            }
+            Err(err) => {
+                if let Some((cached_feed, _)) = &cached {
+                    warning = Some(err.user_message());
+                    feed = Some(cached_feed.clone());
+                } else {
+                    return yt_error_response(err);
+                }
+            }
+        }
+    }
+
+    let pool = feed
+        .as_ref()
+        .map(|f| unique_home_tracks(f, &hidden))
+        .unwrap_or_default();
+    if pool.is_empty() {
+        return no_store(
+            Json(json!({
+                "items": [],
+                "refreshed": refreshed,
+                "warning": warning,
+                "total": 0,
+            }))
+            .into_response(),
+        );
+    }
+    let mut rng = rand::thread_rng();
+    let mut unseen: Vec<Track> = pool
+        .iter()
+        .filter(|t| !exclude_ids.contains(&t.video_id))
+        .cloned()
+        .collect();
+    let mut seen: Vec<Track> = pool
+        .iter()
+        .filter(|t| exclude_ids.contains(&t.video_id))
+        .cloned()
+        .collect();
+    unseen.shuffle(&mut rng);
+    seen.shuffle(&mut rng);
+    let mut items: Vec<Track> = unseen.into_iter().take(count).collect();
+    if items.len() < count {
+        let remaining = count - items.len();
+        items.extend(seen.into_iter().take(remaining));
+    }
+    let total = pool.len();
+    no_store(
+        Json(json!({
+            "items": items,
+            "refreshed": refreshed,
+            "warning": warning,
+            "total": total,
+        }))
+        .into_response(),
+    )
+}
+
 // --- music: cover cache ----------------------------------------------------
 
 #[derive(Deserialize)]
@@ -1417,5 +1735,14 @@ mod tests {
     fn query_normalisation() {
         assert_eq!(normalise_query("  Fairuz   Kifak  "), "fairuz kifak");
         assert_eq!(normalise_query("LoFi"), "lofi");
+    }
+
+    #[test]
+    fn playlist_names_are_trimmed_and_validated() {
+        assert_eq!(valid_playlist_name("  Road Trip  ").as_deref(), Some("Road Trip"));
+        assert_eq!(valid_playlist_name(""), None);
+        assert_eq!(valid_playlist_name("   "), None);
+        assert_eq!(valid_playlist_name(&"x".repeat(81)), None);
+        assert_eq!(valid_playlist_name("bad\nname"), None);
     }
 }

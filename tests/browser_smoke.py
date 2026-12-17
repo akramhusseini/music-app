@@ -135,6 +135,74 @@ def main():
             )
             check(True, "audio plays in browser")
 
+            # Playlists: create, add a track, play looping
+            page.click("#tab-playlists")
+            page.wait_for_selector("#view-playlists:not(.hidden)")
+            page.fill("#new-playlist-name", "Favorites")
+            page.click("#new-playlist-form button[type=submit]")
+            page.wait_for_selector("#playlists-list .list-row", timeout=10000)
+            check("Favorites" in page.locator("#playlists-list").inner_text(), "playlist created in UI")
+
+            page.click("#tab-home")
+            page.wait_for_selector("#view-home:not(.hidden)")
+            page.click(".track-row[data-video-id='CCCCCCCCCCC'] button[aria-label='Add to playlist']")
+            page.wait_for_selector("#panel-playlist-add:not(.hidden)", timeout=10000)
+            check("Gamma Song" in page.locator("#playlist-add-track").inner_text(), "add overlay shows track title")
+            page.locator("#playlist-choices button", has_text="Favorites").click()
+            page.wait_for_function(
+                "() => document.getElementById('panel-playlist-add').classList.contains('hidden')",
+                timeout=10000,
+            )
+            check("Favorites" in (page.locator("#toast").text_content() or ""), "toast confirms add to playlist")
+
+            page.click("#tab-playlists")
+            page.wait_for_selector("#playlists-list .list-row", timeout=10000)
+            page.locator("#playlists-list .list-row", has_text="Favorites").locator("button", has_text="Open").click()
+            page.wait_for_selector("#playlist-detail:not(.hidden)", timeout=10000)
+            check("Favorites" in (page.locator("#playlist-title").text_content() or ""), "playlist detail opens")
+            check("Gamma Song" in page.locator("#playlist-tracks").inner_text(), "playlist detail lists selected track")
+            page.click("#btn-playlist-play")
+            page.wait_for_function(
+                "() => { const a = document.getElementById('audio'); return a.src && a.src.indexOf('/api/audio/CCCCCCCCCCC') >= 0; }",
+                timeout=15000,
+            )
+            page.wait_for_function(
+                "() => (document.getElementById('player-status').textContent || '').includes('Looping playlist: Favorites')",
+                timeout=10000,
+            )
+            check(True, "playlist play shows looping status")
+            # Fixture is ~0.8s; a single-item normal queue would end and pause.
+            page.wait_for_timeout(1500)
+            page.wait_for_function(
+                "() => { const a = document.getElementById('audio'); return !a.paused && a.src.indexOf('/api/audio/CCCCCCCCCCC') >= 0 && a.currentTime > 0; }",
+                timeout=5000,
+            )
+            check(True, "playlist loops continuously")
+
+            # Shuffle mode: loads random suggestions and keeps playing
+            page.click("#tab-home")
+            page.wait_for_selector("#view-home:not(.hidden)")
+            calls_before = mock.home_calls
+            page.click("#btn-shuffle")
+            page.wait_for_function(
+                "() => { const a = document.getElementById('audio'); return a.src && a.src.indexOf('/api/audio/') >= 0; }",
+                timeout=15000,
+            )
+            page.wait_for_function(
+                "() => (document.getElementById('player-status').textContent || '').includes('Shuffle suggestions')",
+                timeout=10000,
+            )
+            check(mock.home_calls > calls_before, "shuffle refreshed suggestions from mock upstream")
+            check(True, "shuffle mode plays random suggestions")
+            for _ in range(4):
+                page.click("#btn-next")
+                page.wait_for_timeout(450)
+            page.wait_for_function(
+                "() => { const a = document.getElementById('audio'); return !a.paused && a.src.indexOf('/api/audio/') >= 0; }",
+                timeout=15000,
+            )
+            check(True, "shuffle keeps playing across batches")
+
             # Dislike removes the row and reaches YouTube
             page.click(".track-row[data-video-id='BBBBBBBBBBB'] button[aria-label='Dislike']")
             page.wait_for_function(
@@ -174,7 +242,7 @@ def main():
                 timeout=10000,
             )
             cache_text = page.locator("#cache-stats").text_content()
-            check("1 tracks" in (cache_text or ""), f"cache stats shown ({cache_text})")
+            check("tracks" in (cache_text or "") and "0 tracks" not in (cache_text or ""), f"cache stats shown ({cache_text})")
             check(page.locator("#passkey-list").count() == 1, "passkey list rendered")
             page.click("#btn-settings-close")
             page.wait_for_function(

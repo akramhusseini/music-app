@@ -1,8 +1,10 @@
 //! music-app frontend, compiled to WebAssembly (wasm-bindgen + web-sys).
 //!
 //! Screens: passkey login / first-time setup / recovery -> player app with
-//! For you, Search and Hidden tabs, a bottom player and settings. All DOM and
-//! WebAuthn work is in Rust; the only external JS is the two-line module loader.
+//! For you, Search, Playlists and Hidden tabs, a bottom player and settings.
+//! Supports looping playlists and an endless shuffle mode fed by YouTube
+//! suggestions. All DOM and WebAuthn work is in Rust; the only external JS is
+//! the two-line module loader.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -33,6 +35,35 @@ struct State {
     current_index: Option<usize>,
     current_track: Option<Track>,
     play_seq: u64,
+    play_mode: PlayMode,
+    mode_note: String,
+    shuffle_loading: bool,
+    pending_add: Option<Track>,
+    current_playlist: Option<PlaylistDetail>,
+    playlists: Vec<PlaylistSummary>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum PlayMode {
+    #[default]
+    Normal,
+    LoopPlaylist,
+    Shuffle,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PlaylistSummary {
+    id: i64,
+    name: String,
+    track_count: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PlaylistDetail {
+    id: i64,
+    name: String,
+    #[serde(default)]
+    items: Vec<Track>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -304,6 +335,10 @@ fn describe_error(code: &str) -> String {
         }
         "yt_upstream" | "yt_parse" => "YouTube Music request failed. Try again later.".to_string(),
         "invalid_query" => "Enter a search query.".to_string(),
+        "invalid_name" => "Enter a playlist name (1-80 characters).".to_string(),
+        "playlist_exists" => "A playlist with that name already exists.".to_string(),
+        "playlist_not_found" => "That playlist no longer exists.".to_string(),
+        "playlist_item_not_found" => "That track is no longer in the playlist.".to_string(),
         "invalid_video_id" | "invalid_url" | "invalid_mode" => "Invalid request.".to_string(),
         "cover_failed" => "Cover image failed.".to_string(),
         "not_cached" => "Audio is not cached yet.".to_string(),
@@ -554,6 +589,12 @@ fn auth_expired() {
         st.queue.clear();
         st.current_index = None;
         st.current_track = None;
+        st.play_mode = PlayMode::Normal;
+        st.mode_note.clear();
+        st.shuffle_loading = false;
+        st.pending_add = None;
+        st.current_playlist = None;
+        st.playlists.clear();
         st.play_seq += 1;
     });
     let audio = audio_el();
@@ -662,6 +703,7 @@ async fn after_login() {
     hide_banner();
     set_hidden(&get_el("view-search"), true);
     set_hidden(&get_el("view-hidden"), true);
+    set_hidden(&get_el("view-playlists"), true);
     set_hidden(&get_el("view-home"), false);
     set_tab_active("tab-home");
     load_home(false).await;
@@ -670,7 +712,7 @@ async fn after_login() {
 // --- app: tabs / banner / toast --------------------------------------------
 
 fn set_tab_active(active: &str) {
-    for id in ["tab-home", "tab-search", "tab-hidden"] {
+    for id in ["tab-home", "tab-search", "tab-playlists", "tab-hidden"] {
         let el = get_el(id);
         let class = if id == active {
             "tab active"
@@ -685,10 +727,15 @@ fn switch_tab(tab: &str) {
     set_tab_active(tab);
     set_hidden(&get_el("view-home"), tab != "home");
     set_hidden(&get_el("view-search"), tab != "search");
+    set_hidden(&get_el("view-playlists"), tab != "playlists");
     set_hidden(&get_el("view-hidden"), tab != "hidden");
     if tab == "hidden" {
         spawn_local(async {
             load_hidden().await;
+        });
+    } else if tab == "playlists" {
+        spawn_local(async {
+            load_playlists().await;
         });
     }
 }
@@ -733,10 +780,24 @@ fn render_track_rows(container: &Element, tracks: &[Track]) {
             let t = play_track.clone();
             let q = (*play_queue).clone();
             spawn_local(async move {
-                play_track_action(t, q, index).await;
+                play_track_action(t, q, index, PlayMode::Normal, String::new()).await;
             });
         });
         let _ = actions.append_child(&play);
+
+        let add = create("button", None);
+        let _ = add.set_attribute("type", "button");
+        let _ = add.set_attribute("aria-label", "Add to playlist");
+        let _ = add.set_attribute("title", "Add to playlist");
+        add.set_text_content(Some("＋"));
+        let a_track = track.clone();
+        on_click(&add, move || {
+            let t = a_track.clone();
+            spawn_local(async move {
+                open_add_to_playlist(t).await;
+            });
+        });
+        let _ = actions.append_child(&add);
 
         let dislike = create("button", None);
         let _ = dislike.set_attribute("type", "button");
@@ -1012,6 +1073,367 @@ async fn load_hidden() {
     }
 }
 
+// --- app: playlists --------------------------------------------------------
+
+fn parse_playlists(data: &Value) -> Vec<PlaylistSummary> {
+    data.get("playlists")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| serde_json::from_value::<PlaylistSummary>(v.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn load_playlists() {
+    set_text("playlists-status", "Loading playlists…");
+    let list = get_el("playlists-list");
+    clear(&list);
+    match api("GET", "/api/playlists", None).await {
+        Ok(data) => {
+            let summaries = parse_playlists(&data);
+            STATE.with(|s| s.borrow_mut().playlists = summaries.clone());
+            set_hidden(&get_el("playlists-browser"), false);
+            set_hidden(&get_el("playlist-detail"), true);
+            STATE.with(|s| s.borrow_mut().current_playlist = None);
+            if summaries.is_empty() {
+                set_text(
+                    "playlists-status",
+                    "No playlists yet. Create one below or use ＋ on any track.",
+                );
+                return;
+            }
+            set_text("playlists-status", "");
+            for summary in summaries {
+                let row = create("div", Some("list-row"));
+                let meta = create("div", Some("meta"));
+                append_text(&meta, "div", Some("track-title"), &summary.name);
+                let count_label = if summary.track_count == 1 {
+                    "1 track".to_string()
+                } else {
+                    format!("{} tracks", summary.track_count)
+                };
+                append_text(&meta, "div", Some("track-sub"), &count_label);
+                let _ = row.append_child(&meta);
+
+                let actions = create("div", Some("row-actions"));
+                let open = create("button", None);
+                let _ = open.set_attribute("type", "button");
+                open.set_text_content(Some("Open"));
+                let open_id = summary.id;
+                on_click(&open, move || {
+                    spawn_local(async move {
+                        open_playlist(open_id).await;
+                    });
+                });
+                let _ = actions.append_child(&open);
+
+                let loop_btn = create("button", None);
+                let _ = loop_btn.set_attribute("type", "button");
+                let _ = loop_btn.set_attribute("class", "primary");
+                loop_btn.set_text_content(Some("▶ Loop"));
+                let loop_id = summary.id;
+                on_click(&loop_btn, move || {
+                    spawn_local(async move {
+                        play_playlist_by_id(loop_id).await;
+                    });
+                });
+                let _ = actions.append_child(&loop_btn);
+                let _ = row.append_child(&actions);
+                let _ = list.append_child(&row);
+            }
+        }
+        Err(code) => set_text("playlists-status", &describe_error(&code)),
+    }
+}
+
+async fn open_playlist(id: i64) {
+    match api("GET", &format!("/api/playlists/{id}"), None).await {
+        Ok(data) => {
+            if let Ok(detail) = serde_json::from_value::<PlaylistDetail>(data) {
+                STATE.with(|s| s.borrow_mut().current_playlist = Some(detail.clone()));
+                render_playlist_detail(&detail);
+            } else {
+                show_toast("Could not read playlist");
+            }
+        }
+        Err(code) => show_toast(&format!("Playlist failed: {}", describe_error(&code))),
+    }
+}
+
+fn render_playlist_detail(detail: &PlaylistDetail) {
+    set_hidden(&get_el("playlists-browser"), true);
+    set_hidden(&get_el("playlist-detail"), false);
+    set_text("playlist-title", &detail.name);
+    let count = detail.items.len();
+    set_text(
+        "playlist-status",
+        &if count == 0 {
+            "Empty playlist — add tracks with ＋ in For you or Search.".to_string()
+        } else if count == 1 {
+            "1 track".to_string()
+        } else {
+            format!("{count} tracks")
+        },
+    );
+    let container = get_el("playlist-tracks");
+    clear(&container);
+    if detail.items.is_empty() {
+        return;
+    }
+    let items = Rc::new(detail.items.clone());
+    let playlist_name = detail.name.clone();
+    for (index, track) in detail.items.iter().enumerate() {
+        let row = create("div", Some("track-row"));
+        let _ = row.set_attribute("data-video-id", &track.video_id);
+
+        let cover: Element = match &track.thumbnail {
+            Some(url) => {
+                let img = create("img", Some("cover"));
+                let _ = img.set_attribute("alt", "");
+                let _ = img.set_attribute("loading", "lazy");
+                let _ = img.set_attribute(
+                    "src",
+                    &format!("/api/cover?url={}", percent_encode(url)),
+                );
+                img
+            }
+            None => create("div", Some("cover")),
+        };
+        let _ = row.append_child(&cover);
+        let meta = create("div", Some("track-meta"));
+        append_text(&meta, "div", Some("track-title"), &track.title);
+        append_text(&meta, "div", Some("track-sub"), &track.subtitle);
+        let _ = row.append_child(&meta);
+
+        let actions = create("div", Some("track-actions"));
+        let play = create("button", None);
+        let _ = play.set_attribute("type", "button");
+        let _ = play.set_attribute("aria-label", "Play");
+        play.set_text_content(Some("▶"));
+        let play_track = track.clone();
+        let play_items = items.clone();
+        let play_name = playlist_name.clone();
+        on_click(&play, move || {
+            let t = play_track.clone();
+            let q = (*play_items).clone();
+            let note = format!("Looping playlist: {}", play_name);
+            spawn_local(async move {
+                play_track_action(t, q, index, PlayMode::LoopPlaylist, note).await;
+            });
+        });
+        let _ = actions.append_child(&play);
+
+        let remove = create("button", None);
+        let _ = remove.set_attribute("type", "button");
+        let _ = remove.set_attribute("aria-label", "Remove from playlist");
+        let _ = remove.set_attribute("title", "Remove from playlist");
+        remove.set_text_content(Some("✕"));
+        let remove_id = detail.id;
+        let remove_video = track.video_id.clone();
+        on_click(&remove, move || {
+            let video_id = remove_video.clone();
+            spawn_local(async move {
+                remove_playlist_item(remove_id, video_id).await;
+            });
+        });
+        let _ = actions.append_child(&remove);
+        let _ = row.append_child(&actions);
+        let _ = container.append_child(&row);
+    }
+}
+
+async fn remove_playlist_item(playlist_id: i64, video_id: String) {
+    let path = format!("/api/playlists/{playlist_id}/items/{video_id}");
+    match api("DELETE", &path, None).await {
+        Ok(_) => {
+            show_toast("Removed from playlist");
+            open_playlist(playlist_id).await;
+        }
+        Err(code) => show_toast(&format!("Remove failed: {}", describe_error(&code))),
+    }
+}
+
+async fn play_playlist_by_id(id: i64) {
+    match api("GET", &format!("/api/playlists/{id}"), None).await {
+        Ok(data) => {
+            if let Ok(detail) = serde_json::from_value::<PlaylistDetail>(data) {
+                STATE.with(|s| s.borrow_mut().current_playlist = Some(detail.clone()));
+                if detail.items.is_empty() {
+                    show_toast("Playlist is empty");
+                    return;
+                }
+                let note = format!("Looping playlist: {}", detail.name);
+                let first = detail.items[0].clone();
+                play_track_action(first, detail.items, 0, PlayMode::LoopPlaylist, note).await;
+            }
+        }
+        Err(code) => show_toast(&format!("Playlist failed: {}", describe_error(&code))),
+    }
+}
+
+async fn play_current_playlist() {
+    let detail = STATE.with(|s| s.borrow().current_playlist.clone());
+    let Some(detail) = detail else {
+        show_toast("Open a playlist first");
+        return;
+    };
+    if detail.items.is_empty() {
+        show_toast("Playlist is empty");
+        return;
+    }
+    let note = format!("Looping playlist: {}", detail.name);
+    let first = detail.items[0].clone();
+    play_track_action(first, detail.items, 0, PlayMode::LoopPlaylist, note).await;
+}
+
+async fn delete_current_playlist() {
+    let detail = STATE.with(|s| s.borrow().current_playlist.clone());
+    let Some(detail) = detail else {
+        return;
+    };
+    let confirmed = window()
+        .confirm_with_message(&format!("Delete playlist \"{}\"?", detail.name))
+        .unwrap_or(false);
+    if !confirmed {
+        return;
+    }
+    match api("DELETE", &format!("/api/playlists/{}", detail.id), None).await {
+        Ok(_) => {
+            STATE.with(|s| s.borrow_mut().current_playlist = None);
+            show_toast("Playlist deleted");
+            load_playlists().await;
+        }
+        Err(code) => show_toast(&format!("Delete failed: {}", describe_error(&code))),
+    }
+}
+
+async fn create_playlist_from_form() {
+    let raw = input_el("new-playlist-name").value();
+    let name = raw.trim().to_string();
+    if name.is_empty() {
+        set_text("playlists-status", "Enter a playlist name.");
+        return;
+    }
+    match api("POST", "/api/playlists", Some(json!({ "name": name }))).await {
+        Ok(_) => {
+            input_el("new-playlist-name").set_value("");
+            show_toast("Playlist created");
+            load_playlists().await;
+        }
+        Err(code) => set_text("playlists-status", &describe_error(&code)),
+    }
+}
+
+// --- app: add-to-playlist overlay ------------------------------------------
+
+fn close_add_to_playlist_panel() {
+    STATE.with(|s| s.borrow_mut().pending_add = None);
+    set_text("playlist-add-error", "");
+    set_hidden(&get_el("panel-playlist-add"), true);
+}
+
+async fn open_add_to_playlist(track: Track) {
+    STATE.with(|s| s.borrow_mut().pending_add = Some(track.clone()));
+    set_text("playlist-add-track", &track.title);
+    set_text("playlist-add-error", "");
+    input_el("new-playlist-name-add").set_value("");
+    set_hidden(&get_el("panel-playlist-add"), false);
+    let choices = get_el("playlist-choices");
+    clear(&choices);
+    match api("GET", "/api/playlists", None).await {
+        Ok(data) => {
+            let summaries = parse_playlists(&data);
+            STATE.with(|s| s.borrow_mut().playlists = summaries.clone());
+            if summaries.is_empty() {
+                append_text(
+                    &choices,
+                    "p",
+                    Some("hint"),
+                    "No playlists yet — create one below.",
+                );
+                return;
+            }
+            for summary in summaries {
+                let button = create("button", Some("playlist-choice"));
+                let _ = button.set_attribute("type", "button");
+                button.set_text_content(Some(&format!(
+                    "{} ({} tracks)",
+                    summary.name, summary.track_count
+                )));
+                let id = summary.id;
+                let name = summary.name.clone();
+                on_click(&button, move || {
+                    let name = name.clone();
+                    spawn_local(async move {
+                        add_pending_to_playlist(id, name).await;
+                    });
+                });
+                let _ = choices.append_child(&button);
+            }
+        }
+        Err(code) => set_text("playlist-add-error", &describe_error(&code)),
+    }
+}
+
+async fn add_pending_to_playlist(playlist_id: i64, playlist_name: String) {
+    let pending = STATE.with(|s| s.borrow().pending_add.clone());
+    let Some(track) = pending else {
+        return;
+    };
+    let body = json!({
+        "video_id": track.video_id,
+        "title": track.title,
+        "subtitle": track.subtitle,
+        "thumbnail": track.thumbnail,
+        "feedback_token": track.feedback_token,
+    });
+    match api(
+        "POST",
+        &format!("/api/playlists/{playlist_id}/items"),
+        Some(body),
+    )
+    .await
+    {
+        Ok(result) => {
+            let added = result.get("added").and_then(|v| v.as_bool()).unwrap_or(true);
+            close_add_to_playlist_panel();
+            if added {
+                show_toast(&format!("Added to {}", playlist_name));
+            } else {
+                show_toast(&format!("Already in {}", playlist_name));
+            }
+        }
+        Err(code) => set_text(
+            "playlist-add-error",
+            &format!("Could not add: {}", describe_error(&code)),
+        ),
+    }
+}
+
+async fn create_playlist_for_pending() {
+    let raw = input_el("new-playlist-name-add").value();
+    let name = raw.trim().to_string();
+    if name.is_empty() {
+        set_text("playlist-add-error", "Enter a playlist name.");
+        return;
+    }
+    match api("POST", "/api/playlists", Some(json!({ "name": name }))).await {
+        Ok(data) => {
+            let id = data
+                .pointer("/playlist/id")
+                .and_then(|v| v.as_i64());
+            let Some(id) = id else {
+                set_text("playlist-add-error", "Could not create playlist.");
+                return;
+            };
+            add_pending_to_playlist(id, name).await;
+        }
+        Err(code) => set_text("playlist-add-error", &describe_error(&code)),
+    }
+}
+
 // --- app: player -----------------------------------------------------------
 
 fn set_player_status(text: &str) {
@@ -1038,12 +1460,20 @@ fn highlight_current(video_id: &str) {
     }
 }
 
-async fn play_track_action(track: Track, queue: Vec<Track>, index: usize) {
+async fn play_track_action(
+    track: Track,
+    queue: Vec<Track>,
+    index: usize,
+    mode: PlayMode,
+    note: String,
+) {
     let seq = STATE.with(|s| {
         let mut st = s.borrow_mut();
         st.queue = queue;
         st.current_index = Some(index);
         st.current_track = Some(track.clone());
+        st.play_mode = mode;
+        st.mode_note = note;
         st.play_seq += 1;
         st.play_seq
     });
@@ -1069,6 +1499,10 @@ async fn play_track_action(track: Track, queue: Vec<Track>, index: usize) {
 
 fn is_current(seq: u64) -> bool {
     STATE.with(|s| s.borrow().play_seq == seq)
+}
+
+fn current_mode_note() -> String {
+    STATE.with(|s| s.borrow().mode_note.clone())
 }
 
 async fn prepare_and_play(video_id: String, title: String, artist: String, seq: u64) {
@@ -1159,7 +1593,8 @@ async fn start_audio(video_id: &str, seq: u64) {
             Ok(_) => {
                 if is_current(seq) {
                     update_play_icon(true);
-                    set_player_status("");
+                    let note = current_mode_note();
+                    set_player_status(&note);
                 }
             }
             Err(err) => {
@@ -1183,34 +1618,248 @@ async fn start_audio(video_id: &str, seq: u64) {
     }
 }
 
+async fn start_shuffle() {
+    let already_loading = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if st.shuffle_loading {
+            return true;
+        }
+        st.shuffle_loading = true;
+        false
+    });
+    if already_loading {
+        return;
+    }
+    let before_seq = STATE.with(|s| s.borrow().play_seq);
+    let exclude_ids: Vec<String> = STATE.with(|s| {
+        s.borrow()
+            .queue
+            .iter()
+            .map(|t| t.video_id.clone())
+            .take(100)
+            .collect()
+    });
+    let mut path = "/api/shuffle?count=12&refresh=1".to_string();
+    if !exclude_ids.is_empty() {
+        path.push_str(&format!("&exclude={}", percent_encode(&exclude_ids.join(","))));
+    }
+    set_player_status("Loading shuffle suggestions…");
+    let result = api("GET", &path, None).await;
+    STATE.with(|s| s.borrow_mut().shuffle_loading = false);
+    match result {
+        Ok(data) => {
+            if !is_current(before_seq) {
+                return;
+            }
+            let items: Vec<Track> = data
+                .get("items")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| serde_json::from_value::<Track>(v.clone()).ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if items.is_empty() {
+                show_toast("No shuffle suggestions available");
+                set_player_status("No shuffle suggestions");
+                return;
+            }
+            if let Some(warning) = data.get("warning").and_then(|v| v.as_str()) {
+                show_toast(&format!(
+                    "Using cached suggestions — {}",
+                    describe_error(warning)
+                ));
+            }
+            let first = items[0].clone();
+            play_track_action(
+                first,
+                items,
+                0,
+                PlayMode::Shuffle,
+                "Shuffle suggestions".to_string(),
+            )
+            .await;
+        }
+        Err(code) => {
+            set_player_status(&format!("Shuffle failed: {}", describe_error(&code)));
+            show_toast(&format!("Shuffle failed: {}", describe_error(&code)));
+        }
+    }
+}
+
+async fn shuffle_extend_and_play(
+    old_idx: usize,
+    old_queue: Vec<Track>,
+    seq: u64,
+    note: String,
+) {
+    let already_loading = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if st.shuffle_loading {
+            return true;
+        }
+        st.shuffle_loading = true;
+        false
+    });
+    if already_loading {
+        return;
+    }
+    set_player_status("Shuffle • loading more suggestions…");
+    let exclude_ids: Vec<String> = old_queue
+        .iter()
+        .map(|t| t.video_id.clone())
+        .take(300)
+        .collect();
+    let path = format!(
+        "/api/shuffle?count=10&exclude={}",
+        percent_encode(&exclude_ids.join(","))
+    );
+    let mut items_opt: Option<Vec<Track>> = None;
+    let mut last_err: Option<String> = None;
+    for attempt in 0..3 {
+        match api("GET", &path, None).await {
+            Ok(data) => {
+                let items: Vec<Track> = data
+                    .get("items")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| serde_json::from_value::<Track>(v.clone()).ok())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !items.is_empty() {
+                    items_opt = Some(items);
+                    break;
+                }
+                last_err = Some("yt_upstream".to_string());
+            }
+            Err(code) => last_err = Some(code),
+        }
+        if attempt < 2 {
+            sleep_ms(1200).await;
+        }
+    }
+    STATE.with(|s| s.borrow_mut().shuffle_loading = false);
+    if !is_current(seq) {
+        return;
+    }
+    if let Some(items) = items_opt {
+        let plan = STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            if st.play_seq != seq
+                || st.play_mode != PlayMode::Shuffle
+                || st.current_index != Some(old_idx)
+            {
+                return None;
+            }
+            let start = st.queue.len();
+            st.queue.extend(items);
+            let new_idx = start;
+            if new_idx >= st.queue.len() {
+                return None;
+            }
+            Some((st.queue[new_idx].clone(), st.queue.clone(), new_idx))
+        });
+        if let Some((track, queue, new_idx)) = plan {
+            play_track_action(track, queue, new_idx, PlayMode::Shuffle, note).await;
+        }
+    } else {
+        let code = last_err.unwrap_or_else(|| "network".to_string());
+        let message = format!("Shuffle failed: {} — tap next to retry", describe_error(&code));
+        set_player_status(&message);
+        show_toast(&message);
+    }
+}
+
 async fn play_relative(delta: i32) {
-    let next = STATE.with(|s| {
+    let snapshot = STATE.with(|s| {
         let st = s.borrow();
         let queue = st.queue.clone();
         if queue.is_empty() {
             return None;
         }
-        let idx = st.current_index? as i32;
-        let next_idx = idx + delta;
-        if next_idx < 0 || next_idx as usize >= queue.len() {
-            return None;
-        }
-        let track = queue[next_idx as usize].clone();
-        Some((track, queue, next_idx as usize))
+        let idx = st.current_index?;
+        Some((st.play_mode, idx, queue, st.mode_note.clone(), st.play_seq))
     });
-    match next {
-        Some((track, queue, index)) => {
-            play_track_action(track, queue, index).await;
+    let Some((mode, idx, queue, note, seq)) = snapshot else {
+        set_player_status("Queue is empty");
+        return;
+    };
+    let len = queue.len();
+    match mode {
+        PlayMode::Normal => {
+            let next = idx as i32 + delta;
+            if next < 0 || next as usize >= len {
+                set_player_status(if delta < 0 { "Start of queue" } else { "End of queue" });
+                return;
+            }
+            let next_idx = next as usize;
+            play_track_action(
+                queue[next_idx].clone(),
+                queue,
+                next_idx,
+                PlayMode::Normal,
+                note,
+            )
+            .await;
         }
-        None => set_player_status("End of queue"),
+        PlayMode::LoopPlaylist => {
+            let next_idx = (idx as i32 + delta).rem_euclid(len as i32) as usize;
+            play_track_action(
+                queue[next_idx].clone(),
+                queue,
+                next_idx,
+                PlayMode::LoopPlaylist,
+                note,
+            )
+            .await;
+        }
+        PlayMode::Shuffle => {
+            let next = idx as i32 + delta;
+            if delta >= 0 {
+                if next >= 0 && (next as usize) < len {
+                    let next_idx = next as usize;
+                    play_track_action(
+                        queue[next_idx].clone(),
+                        queue,
+                        next_idx,
+                        PlayMode::Shuffle,
+                        note,
+                    )
+                    .await;
+                } else {
+                    shuffle_extend_and_play(idx, queue, seq, note).await;
+                }
+            } else if next >= 0 {
+                let next_idx = next as usize;
+                play_track_action(
+                    queue[next_idx].clone(),
+                    queue,
+                    next_idx,
+                    PlayMode::Shuffle,
+                    note,
+                )
+                .await;
+            } else {
+                set_player_status("Start of shuffle queue");
+            }
+        }
     }
 }
 
-fn current_track_view() -> Option<(Track, Vec<Track>, usize)> {
+fn current_track_view() -> Option<(Track, Vec<Track>, usize, PlayMode, String)> {
     STATE.with(|s| {
         let st = s.borrow();
         let track = st.current_track.clone()?;
-        Some((track, st.queue.clone(), st.current_index.unwrap_or(0)))
+        Some((
+            track,
+            st.queue.clone(),
+            st.current_index.unwrap_or(0),
+            st.play_mode,
+            st.mode_note.clone(),
+        ))
     })
 }
 
@@ -1516,7 +2165,13 @@ pub fn start() {
     // app controls
     on_click(&get_el("tab-home"), || switch_tab("home"));
     on_click(&get_el("tab-search"), || switch_tab("search"));
+    on_click(&get_el("tab-playlists"), || switch_tab("playlists"));
     on_click(&get_el("tab-hidden"), || switch_tab("hidden"));
+    on_click(&get_el("btn-shuffle"), || {
+        spawn_local(async {
+            start_shuffle().await;
+        });
+    });
     on_click(&get_el("btn-refresh"), || {
         spawn_local(async {
             load_home(true).await;
@@ -1538,9 +2193,9 @@ pub fn start() {
     on_click(&get_el("btn-play"), || {
         let audio = audio_el();
         if audio.src().is_empty() || audio.src().ends_with("/") {
-            if let Some((track, queue, index)) = current_track_view() {
+            if let Some((track, queue, index, mode, note)) = current_track_view() {
                 spawn_local(async move {
-                    play_track_action(track, queue, index).await;
+                    play_track_action(track, queue, index, mode, note).await;
                 });
             }
             return;
@@ -1552,7 +2207,8 @@ pub fn start() {
                         match JsFuture::from(promise).await {
                             Ok(_) => {
                                 update_play_icon(true);
-                                set_player_status("");
+                                let note = current_mode_note();
+                                set_player_status(&note);
                             }
                             Err(err) => {
                                 let name = get_prop(&err, "name").as_string().unwrap_or_default();
@@ -1577,6 +2233,39 @@ pub fn start() {
     on_click(&get_el("btn-next"), || {
         spawn_local(async {
             play_relative(1).await;
+        });
+    });
+
+    // playlist controls
+    on_event(&get_el("new-playlist-form"), "submit", |ev| {
+        ev.prevent_default();
+        spawn_local(async {
+            create_playlist_from_form().await;
+        });
+    });
+    on_click(&get_el("playlist-back"), || {
+        STATE.with(|s| s.borrow_mut().current_playlist = None);
+        set_hidden(&get_el("playlist-detail"), true);
+        spawn_local(async {
+            load_playlists().await;
+        });
+    });
+    on_click(&get_el("btn-playlist-play"), || {
+        spawn_local(async {
+            play_current_playlist().await;
+        });
+    });
+    on_click(&get_el("btn-playlist-delete"), || {
+        spawn_local(async {
+            delete_current_playlist().await;
+        });
+    });
+    on_click(&get_el("btn-playlist-add-close"), || {
+        close_add_to_playlist_panel();
+    });
+    on_click(&get_el("btn-create-playlist-add"), || {
+        spawn_local(async {
+            create_playlist_for_pending().await;
         });
     });
 

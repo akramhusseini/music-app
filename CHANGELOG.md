@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- Playlists: create/list/delete named playlists, add tracks from any track row
+  (＋ overlay), remove tracks, view playlist detail, and play a playlist in a
+  continuous loop (next/previous wrap around). New SQLite tables and API
+  endpoints under `/api/playlists`.
+- Endless shuffle mode: “Shuffle my suggestions” button loads random tracks
+  from YouTube home suggestions (hidden filtered, random order, excludes recent
+  queue IDs when possible) and automatically appends new batches so playback
+  continues non-stop. New `GET /api/shuffle` endpoint with cached-home fallback.
+- Browser and integration tests covering playlist CRUD/loop and shuffle
+  refresh/fallback/UI flows.
+
 ## v0.1.0 — 2026-12-17
 
 First public release.

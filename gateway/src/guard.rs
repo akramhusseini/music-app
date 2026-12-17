@@ -148,6 +148,25 @@ pub fn route_template(path: &str) -> String {
             }
         }
     }
+    if let Some(rest) = path.strip_prefix("/api/playlists/") {
+        if let Some(id) = rest.strip_suffix("/items") {
+            if !id.is_empty() && !id.contains('/') {
+                return "/api/playlists/:id/items".to_string();
+            }
+        }
+        if let Some((id, video_id)) = rest.split_once("/items/") {
+            if !id.is_empty()
+                && !id.contains('/')
+                && !video_id.is_empty()
+                && !video_id.contains('/')
+            {
+                return "/api/playlists/:id/items/:video_id".to_string();
+            }
+        }
+        if !rest.is_empty() && !rest.contains('/') {
+            return "/api/playlists/:id".to_string();
+        }
+    }
     path.to_string()
 }
 
@@ -230,5 +249,11 @@ mod tests {
         );
         assert_eq!(route_template("/music_web.js"), "/music_web.js");
         assert_eq!(route_template("/"), "/");
+        assert_eq!(route_template("/api/playlists/12"), "/api/playlists/:id");
+        assert_eq!(route_template("/api/playlists/12/items"), "/api/playlists/:id/items");
+        assert_eq!(
+            route_template("/api/playlists/12/items/AAAAAAAAAAA"),
+            "/api/playlists/:id/items/:video_id"
+        );
     }
 }

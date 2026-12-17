@@ -194,6 +194,39 @@ code {
   gap: 2px;
   flex: 1;
   min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.home-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 2px 0 10px;
+}
+
+.detail-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.detail-head h2 {
+  margin: 0;
+  font-size: 18px;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--text);
+}
+
+.playlist-choice {
+  width: 100%;
+  text-align: left;
 }
 
 .tab {
@@ -487,6 +520,20 @@ code {
 .list-row .meta {
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+@media (max-width: 560px) {
+  .brand {
+    display: none;
+  }
+  .tab {
+    padding: 8px 8px;
+    font-size: 13px;
+  }
+  .track-actions button {
+    padding: 7px 6px;
+    font-size: 13px;
+  }
 }
 
 @media (min-width: 720px) {
