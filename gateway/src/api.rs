@@ -732,16 +732,20 @@ fn yt_error_response(err: YtError) -> Response {
 
 fn filter_home(mut feed: HomeFeed, hidden: &HashSet<String>) -> HomeFeed {
     for section in &mut feed.sections {
-        section.items.retain(|t| !hidden.contains(&t.video_id));
+        section.items.retain(|t| {
+            !hidden.contains(&t.video_id) && !ytmusic::is_live_station_track(t)
+        });
     }
-    feed.sections.retain(|s| !s.items.is_empty());
+    feed.sections.retain(|s| {
+        !s.items.is_empty() && !ytmusic::is_live_station_section(&s.title)
+    });
     feed
 }
 
 fn filter_tracks(tracks: Vec<Track>, hidden: &HashSet<String>) -> Vec<Track> {
     tracks
         .into_iter()
-        .filter(|t| !hidden.contains(&t.video_id))
+        .filter(|t| !hidden.contains(&t.video_id) && !ytmusic::is_live_station_track(t))
         .collect()
 }
 
@@ -1232,8 +1236,11 @@ fn unique_home_tracks(feed: &HomeFeed, hidden: &HashSet<String>) -> Vec<Track> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for section in &feed.sections {
+        if ytmusic::is_live_station_section(&section.title) {
+            continue;
+        }
         for track in &section.items {
-            if hidden.contains(&track.video_id) {
+            if hidden.contains(&track.video_id) || ytmusic::is_live_station_track(track) {
                 continue;
             }
             if seen.insert(track.video_id.clone()) {
@@ -1729,6 +1736,33 @@ mod tests {
         assert_eq!(filtered.sections[0].items[0].video_id, "BBBBBBBBBBB");
         let tracks = filter_tracks(vec![track("AAAAAAAAAAA"), track("BBBBBBBBBBB")], &hidden);
         assert_eq!(tracks.len(), 1);
+    }
+
+    #[test]
+    fn live_stations_are_filtered_from_home_and_shuffle() {
+        let live = Track {
+            video_id: "LLLLLLLLLLL".into(), title: "Station".into(),
+            subtitle: "Artist L • 104 watching".into(), thumbnail: None, feedback_token: None,
+        };
+        let normal = Track {
+            video_id: "AAAAAAAAAAA".into(), title: "Song".into(),
+            subtitle: "Artist • 3:20".into(), thumbnail: None, feedback_token: None,
+        };
+        let feed = HomeFeed {
+            sections: vec![
+                HomeSection { title: "Listen together".into(), items: vec![live.clone()] },
+                HomeSection { title: "Song mixes".into(), items: vec![live.clone(), normal.clone()] },
+            ],
+            fetched_at: 1,
+        };
+        let hidden = HashSet::new();
+        let filtered = filter_home(feed.clone(), &hidden);
+        assert_eq!(filtered.sections.len(), 1);
+        assert_eq!(filtered.sections[0].title, "Song mixes");
+        assert_eq!(filtered.sections[0].items.len(), 1);
+        assert_eq!(filtered.sections[0].items[0].video_id, "AAAAAAAAAAA");
+        assert_eq!(filter_tracks(vec![live.clone(), normal.clone()], &hidden).len(), 1);
+        assert_eq!(unique_home_tracks(&feed, &hidden).len(), 1);
     }
 
     #[test]

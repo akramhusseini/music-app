@@ -536,12 +536,29 @@ fn collect_tracks_from_value(value: &Value) -> Vec<Track> {
             None
         };
         if let Some(track) = track {
-            if seen.insert(track.video_id.clone()) {
+            if !is_live_station_track(&track) && seen.insert(track.video_id.clone()) {
                 tracks.push(track);
             }
         }
     }
     tracks
+}
+
+/// True for YouTube Music's live Listen-together station rows ("Artist • 104
+/// watching"). Those are 24/7 streams and cannot be downloaded as on-demand
+/// audio tracks.
+pub fn is_live_station_track(track: &Track) -> bool {
+    track.subtitle.split(['•', '·', ',']).any(|part| {
+        let part = part.trim().to_ascii_lowercase();
+        part == "watching"
+            || part.ends_with(" watching")
+            || part == "listening now"
+            || part.ends_with(" listening now")
+    })
+}
+
+pub fn is_live_station_section(title: &str) -> bool {
+    title.trim().eq_ignore_ascii_case("listen together")
 }
 
 fn section_title(section: &Value) -> Option<String> {
@@ -589,11 +606,14 @@ fn parse_sections_from_contents(contents: &Value) -> Vec<HomeSection> {
     };
     let mut out = Vec::new();
     for section in array {
+        let title = section_title(section).unwrap_or_else(|| "Recommended".to_string());
+        if is_live_station_section(&title) {
+            continue;
+        }
         let items = collect_tracks_from_value(section);
         if items.is_empty() {
             continue;
         }
-        let title = section_title(section).unwrap_or_else(|| "Recommended".to_string());
         out.push(HomeSection { title, items });
     }
     out
@@ -885,6 +905,82 @@ mod tests {
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].video_id, "BseDR3HzeKU");
         assert_eq!(tracks[0].subtitle, "Fairuz • 3:32");
+    }
+
+    #[test]
+    fn filters_live_listen_together_stations() {
+        let value = json!({
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [
+                                        {
+                                            "musicCarouselShelfRenderer": {
+                                                "header": {
+                                                    "musicCarouselShelfBasicHeaderRenderer": {
+                                                        "title": {"runs": [{"text": "Listen together"}]}
+                                                    }
+                                                },
+                                                "contents": [{
+                                                    "musicTwoRowItemRenderer": {
+                                                        "title": {"runs": [{"text": "Live Station — 24/7"}]},
+                                                        "subtitle": {"runs": [{"text": "Artist L • 104 watching"}]},
+                                                        "navigationEndpoint": {"watchEndpoint": {"videoId": "LLLLLLLLLLL"}}
+                                                    }
+                                                }]
+                                            }
+                                        },
+                                        {
+                                            "musicCarouselShelfRenderer": {
+                                                "header": {
+                                                    "musicCarouselShelfBasicHeaderRenderer": {
+                                                        "title": {"runs": [{"text": "Song mixes"}]}
+                                                    }
+                                                },
+                                                "contents": [
+                                                    {
+                                                        "musicTwoRowItemRenderer": {
+                                                            "title": {"runs": [{"text": "Normal Song"}]},
+                                                            "subtitle": {"runs": [{"text": "Artist A • 2:00"}]},
+                                                            "navigationEndpoint": {"watchEndpoint": {"videoId": "AAAAAAAAAAA"}}
+                                                        }
+                                                    },
+                                                    {
+                                                        "musicResponsiveListItemRenderer": {
+                                                            "flexColumns": [
+                                                                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Live Station"}]}}},
+                                                                {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": "Artist B · 50 watching"}]}}}
+                                                            ],
+                                                            "playlistItemData": {"videoId": "CCCCCCCCCCC"}
+                                                        }
+                                                    }
+                                                ]
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let sections = parse_home_value(&value);
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].title, "Song mixes");
+        assert_eq!(sections[0].items.len(), 1);
+        assert_eq!(sections[0].items[0].video_id, "AAAAAAAAAAA");
+        let live = Track {
+            video_id: "LLLLLLLLLLL".into(), title: "Station".into(),
+            subtitle: "Artist L • 104 watching".into(), thumbnail: None, feedback_token: None,
+        };
+        assert!(is_live_station_track(&live));
+        assert!(is_live_station_section("Listen together"));
+        let normal = Track { subtitle: "Artist • 3:20".into(), ..live };
+        assert!(!is_live_station_track(&normal));
     }
 
     #[test]

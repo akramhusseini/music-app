@@ -32,6 +32,7 @@ VIDEO_BETA = "BBBBBBBBBBB"
 VIDEO_GAMMA = "CCCCCCCCCCC"
 VIDEO_SEARCH = "DDDDDDDDDDD"
 VIDEO_EXTRA = "EEEEEEEEEEE"
+VIDEO_LIVE = "LLLLLLLLLLL"
 COOKIE_SECRET = "test-sapisid-secret-xyz"
 TOKEN_ALPHA = "TOKEN_ALPHA_SECRET_XYZ"
 TOKEN_BETA = "TOKEN_BETA_SECRET_XYZ"
@@ -225,6 +226,26 @@ class MockHandler(BaseHTTPRequestHandler):
                                                             "musicCarouselShelfBasicHeaderRenderer": {
                                                                 "title": {
                                                                     "runs": [
+                                                                        {"text": "Listen together"}
+                                                                    ]
+                                                                }
+                                                            }
+                                                        },
+                                                        "contents": [
+                                                            item_renderer(
+                                                                VIDEO_LIVE,
+                                                                "Live Station",
+                                                                "Artist L • 104 watching",
+                                                            )
+                                                        ],
+                                                    }
+                                                },
+                                                {
+                                                    "musicCarouselShelfRenderer": {
+                                                        "header": {
+                                                            "musicCarouselShelfBasicHeaderRenderer": {
+                                                                "title": {
+                                                                    "runs": [
                                                                         {"text": "Song mixes"}
                                                                     ]
                                                                 }
@@ -288,6 +309,12 @@ class MockHandler(BaseHTTPRequestHandler):
                                                                 VIDEO_SEARCH,
                                                                 "Delta Result",
                                                                 "Artist D · 4:00",
+                                                                None,
+                                                            ),
+                                                            item_renderer(
+                                                                VIDEO_LIVE,
+                                                                "Live Station",
+                                                                "Artist L · 104 watching",
                                                                 None,
                                                             )
                                                         ]
@@ -576,6 +603,10 @@ def main():
             "Alpha Song" in titles and "Beta Song" in titles and "Gamma Song" in titles,
             "home parsed sections, items and continuation",
         )
+        check("Listen together" not in [sec["title"] for sec in sections],
+              "live stations shelf excluded from home")
+        check(VIDEO_LIVE not in [it["video_id"] for sec in sections for it in sec["items"]],
+              "live station row excluded from home")
         alpha = next(it for sec in sections for it in sec["items"] if it["video_id"] == VIDEO_ALPHA)
         check(alpha.get("feedback_token") == TOKEN_ALPHA, "home item carries feedback token")
         check(any(m == "GET" and p == "/" for m, p in mock.requests), "mock recorded bootstrap GET")
@@ -621,7 +652,7 @@ def main():
         r = server.get("/api/search?q=mock%20song")
         check(r.status_code == 200, f"search 200 ({r.status_code}: {r.text[:120]})")
         items = r.json()["items"]
-        check(len(items) == 1 and items[0]["video_id"] == VIDEO_SEARCH, "search parsed result")
+        check(len(items) == 1 and items[0]["video_id"] == VIDEO_SEARCH, "search parsed result and skipped live station")
         check(mock.search_calls == ["mock song"], "search reached upstream with query")
         r = server.get("/api/search?q=mock%20song")
         check(r.status_code == 200 and r.json().get("cached") is True, "search served from cache")
